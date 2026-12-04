@@ -1,0 +1,126 @@
+name: EPUB release
+
+# Daily: mirror upstream into `main`, and if upstream's version (VERSION_DATE
+# in src/Makefile) has no release yet, build the EPUB and publish it.
+# Manual runs can force a rebuild of an existing version.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if this version is already released (replaces its EPUB)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: epub-release
+  cancel-in-progress: false
+
+env:
+  PANDOC_VERSION: "3.14"
+  EPUBCHECK_VERSION: "5.4.0"
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync main with upstream
+        run: gh repo sync "$GITHUB_REPOSITORY" --branch main
+
+      - name: Check out bgc (main mirror)
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          path: bgc
+
+      - name: Check out build tooling (this branch)
+        uses: actions/checkout@v7
+        with:
+          path: tools
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          version=$(sed -n 's/^VERSION_DATE="\(v[0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' bgc/src/Makefile)
+          if [[ -z $version ]]; then
+            echo "::error::could not parse version from bgc/src/Makefile"; exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          if gh release view "$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >>"$GITHUB_OUTPUT"
+            if [[ "${{ inputs.force }}" == "true" ]]; then
+              echo "build=true" >>"$GITHUB_OUTPUT"
+              echo "$version already released; forced rebuild"
+            else
+              echo "build=false" >>"$GITHUB_OUTPUT"
+              echo "$version already released; nothing to do"
+            fi
+          else
+            echo "exists=false" >>"$GITHUB_OUTPUT"
+            echo "build=true" >>"$GITHUB_OUTPUT"
+            echo "$version not released yet; building"
+          fi
+
+      - name: Check out bgbspd (latest)
+        if: steps.decide.outputs.build == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: beejjorgensen/bgbspd
+          path: bgbspd
+
+      - name: Install pandoc and epubcheck
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          curl -fsSLo pandoc.deb \
+            "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-1-amd64.deb"
+          sudo apt-get install -y ./pandoc.deb
+          curl -fsSLo epubcheck.zip \
+            "https://github.com/w3c/epubcheck/releases/download/v${EPUBCHECK_VERSION}/epubcheck-${EPUBCHECK_VERSION}.zip"
+          unzip -q epubcheck.zip -d "$RUNNER_TEMP"
+          echo "EPUBCHECK_JAR=$RUNNER_TEMP/epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" >>"$GITHUB_ENV"
+
+      - name: Build EPUB
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          tools/build-epub.sh bgc bgbspd dist
+          cat dist/build-info.env >>"$GITHUB_ENV"
+
+      - name: Validate EPUB
+        if: steps.decide.outputs.build == 'true'
+        run: java -jar "$EPUBCHECK_JAR" "$EPUB"
+
+      - name: Publish release
+        if: steps.decide.outputs.build == 'true'
+        env:
+          EXISTS: ${{ steps.decide.outputs.exists }}
+        run: |
+          cat >notes.md <<EOF
+          EPUB build of [Beej's Guide to C Programming](https://beej.us/guide/bgc/) ${VERSION}.
+          ${COPYRIGHT}, Brian "Beej Jorgensen" Hall. See LICENSE.md in the source.
+
+          Unofficial: built automatically from upstream sources, not by Beej.
+
+          | | |
+          |---|---|
+          | bgc | [\`${BGC_SHA:0:12}\`](https://github.com/beejjorgensen/bgc/commit/${BGC_SHA}) |
+          | bgbspd | [\`${BGBSPD_SHA:0:12}\`](https://github.com/beejjorgensen/bgbspd/commit/${BGBSPD_SHA}) |
+          | pandoc | ${PANDOC_VERSION} |
+          | epubcheck | ${EPUBCHECK_VERSION} (0 errors) |
+          EOF
+
+          if [[ $EXISTS == true ]]; then
+            gh release upload "$VERSION" "$EPUB" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" --notes-file notes.md -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" "$EPUB" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$BGC_SHA" \
+              --title "Beej's Guide to C ${VERSION} (EPUB)" \
+              --notes-file notes.md
+          fi
