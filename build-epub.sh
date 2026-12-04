@@ -62,7 +62,9 @@ if [[ $webtex_count -ne 1 ]]; then
     echo "       upstream build rule changed; review the epub rule and update build-epub.sh" >&2
     exit 1
 fi
-sed -i "s|--webtex|--math-method=mathml --lua-filter $here/epub-fixes.lua|" "$bgbspd/source.make"
+# lang is explicit because pandoc otherwise derives it from the locale, and
+# CI runs with LANG=C.UTF-8, which gives the invalid language tag "C".
+sed -i "s|--webtex|--math-method=mathml --lua-filter $here/epub-fixes.lua --metadata lang=en-US|" "$bgbspd/source.make"
 
 # --- Build -------------------------------------------------------------------
 
